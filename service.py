@@ -10,7 +10,8 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
 from journal import (Conflict, FloorConflict, NotFound, PAGE, RELAYS,
-                     SCAN_REQUEST_LIMIT, Sink, Source, reserved_range)
+                     SCAN_REQUEST_LIMIT, Sink, Source, SourceMove,
+                     reserved_range)
 
 
 def request(address, path, obj=None):
@@ -167,21 +168,29 @@ class Handler(BaseHTTPRequestHandler):
         action = self.command, url.path
         if action == ('GET', '/health'):
             return {'ready': True}
-        if action == ('GET', '/page') and isinstance(role, (Source, Sink)):
+        if isinstance(role, SourceMove):
+            if action == ('GET', '/source-move'):
+                return role.move_status()
+            if action == ('POST', '/source-move/activate'):
+                # The request carries no parameters; a JSON object is the only
+                # accepted shape and every malformed body is a 400.
+                self.payload()
+                return role.activate_move()
+        if action == ('GET', '/page') and isinstance(role, (Source, Sink, SourceMove)):
             query = parse_qs(url.query)
             after = int(query.get('after', ['0'])[0])
-            if isinstance(role, Source):
+            if isinstance(role, (Source, SourceMove)):
                 relay = query.get('relay', [None])[0]
                 epoch_raw = query.get('epoch', [None])[0]
                 epoch = None if epoch_raw is None else int(epoch_raw)
                 return role.page(after, relay=relay, epoch=epoch)
             return role.page(after)
-        if isinstance(role, Source) and action == ('POST', '/append'):
+        if isinstance(role, (Source, SourceMove)) and action == ('POST', '/append'):
             return {'seq': role.append(self.payload().get('value'))}
-        if isinstance(role, Source) and action == ('POST', '/scan'):
+        if isinstance(role, (Source, SourceMove)) and action == ('POST', '/scan'):
             body = self.payload(limit=SCAN_REQUEST_LIMIT)
             return role.scan(body.get('scanId'), body.get('values'))
-        if isinstance(role, Source) and action == ('GET', '/scan/ranges'):
+        if isinstance(role, (Source, SourceMove)) and action == ('GET', '/scan/ranges'):
             query = parse_qs(url.query)
             try:
                 low = int(query['from'][0])
@@ -189,7 +198,7 @@ class Handler(BaseHTTPRequestHandler):
             except (KeyError, IndexError, ValueError):
                 raise ValueError('scan range requires from and to')
             return role.scan_ranges(low, high)
-        if isinstance(role, Source) and action == ('POST', '/scan/ack'):
+        if isinstance(role, (Source, SourceMove)) and action == ('POST', '/scan/ack'):
             body = self.payload()
             return role.acknowledge(body.get('relay'), body.get('epoch'), body.get('rows'))
         if isinstance(role, Sink):
@@ -239,15 +248,23 @@ def main():
     parser.add_argument('role', choices=('source', 'sink', *RELAYS))
     parser.add_argument('target')
     parser.add_argument('--sink')
+    parser.add_argument('--move-to', dest='move_to', default=None,
+                        help='replicate the source into this target database '
+                             'and migrate it via /source-move/activate')
     parser.add_argument('--bind', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8080)
     args = parser.parse_args()
     if args.role in RELAYS and not args.sink:
         parser.error('relays require --sink')
+    if args.move_to is not None and args.role != 'source':
+        parser.error('--move-to is only supported by the source role')
     if args.role in RELAYS:
         backend = Relay(args.role, args.target, args.sink)
+    elif args.role == 'source':
+        backend = (SourceMove(args.target, args.move_to) if args.move_to
+                   else Source(args.target))
     else:
-        backend = (Source if args.role == 'source' else Sink)(args.target)
+        backend = Sink(args.target)
     with ThreadingHTTPServer((args.bind, args.port), Handler) as server:
         server.backend = backend
         server.serve_forever()

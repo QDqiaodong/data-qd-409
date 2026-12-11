@@ -3,13 +3,15 @@
 from array import array
 from contextlib import closing, contextmanager
 import json
+import os
 import re
 import sqlite3
 import tempfile
 import time
 import uuid
 import zlib
-from threading import Lock
+from threading import Event, Lock, Thread
+from urllib.request import pathname2url
 
 PAGE = 16
 RESERVE = 64
@@ -32,6 +34,12 @@ SCAN_ID_MAX = 48
 SCAN_LIMIT = 4096
 SCAN_REQUEST_LIMIT = 128 * 1024
 SCAN_ID_RE = re.compile(r'[A-Za-z0-9._-]{1,48}\Z')
+
+MOVE_BATCH = 512
+MOVE_IDLE_POLL = 0.02
+MOVE_FAULT_BACKOFF = 0.2
+MOVE_CUTOVER_DEADLINE = 3.0
+MOVE_STATE_TABLE = 'source_move'
 
 
 class Conflict(ValueError):
@@ -248,6 +256,302 @@ class Source(Journal):
     def append(self, value):
         with self.transaction(write=True) as db:
             return db.execute('INSERT INTO events(value) VALUES(?)', (body(value),)).lastrowid
+
+
+class SourceMove:
+    """Online migration of a :class:`Source` journal onto one target database.
+
+    The original database keeps serving every request until
+    :meth:`activate_move` commits the cutover.  A background replicator mirrors
+    the events, scan-round records and per-relay/generation acknowledgements
+    into the target.  Request paths never touch the target, so a temporarily
+    unwritable target cannot add latency or failures to instrument traffic.
+
+    Cutover ordering:
+
+    * every mutating call (``append``/``scan``/``acknowledge``) takes
+      ``_write_gate`` around its commit and dispatch;
+    * activation pauses the background replicator, drains the target and,
+      inside the same gate, re-drains, compares all replicated tables exactly
+      and writes the ``active=target`` marker into the target before flipping
+      the serving pointer;
+    * a write that acquired the gate before the flip is therefore fully
+      replicated and verified; a write acquiring it afterwards is served by the
+      target directly.  No successful write can collide or be lost.
+
+    The active location is recorded durably in the target, so reopening the
+    same pair after a kill reports the real location and either resumes the
+    migration (``original``) or serves the target (``target``).
+    """
+
+    def __init__(self, original_path, target_path):
+        self.original_path = os.fspath(original_path)
+        self.target_path = os.fspath(target_path)
+        if os.path.abspath(self.original_path) == os.path.abspath(self.target_path):
+            raise ValueError('move target must be a different database path')
+        self.original = Source(self.original_path)
+        self._ensure_state_table(self.original)
+        self._target = None
+        self._target_lock = Lock()
+        self._sync_lock = Lock()
+        self._write_gate = Lock()
+        self._activate_gate = Lock()
+        self._stop = Event()
+        self._pause = Event()
+        self._thread = None
+        self.active = 'original'
+        self.serving = self.original
+        if self._read_marker(self.target_path) == 'target':
+            # The pair was reopened after a committed cutover: the target is
+            # the effective source and the old member is no longer written.
+            self.active = 'target'
+            self.serving = self._open_target()
+        else:
+            self._thread = Thread(target=self._replicate_loop,
+                                  name='source-move-replicator', daemon=True)
+            self._thread.start()
+
+    # -- durable move state -------------------------------------------------
+
+    @staticmethod
+    def _ensure_state_table(source):
+        with closing(source.connect()) as db:
+            db.execute(f'CREATE TABLE IF NOT EXISTS {MOVE_STATE_TABLE}'
+                       '(key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+            db.commit()
+
+    @staticmethod
+    def _read_marker(path):
+        """Read the cutover marker without creating or writing the database."""
+        try:
+            uri = 'file:' + pathname2url(os.path.abspath(path)) + '?mode=ro'
+            conn = sqlite3.connect(uri, uri=True, timeout=1)
+        except sqlite3.Error:
+            return None
+        try:
+            row = conn.execute(
+                f'SELECT value FROM {MOVE_STATE_TABLE} WHERE key=?',
+                ('active',)).fetchone()
+            return row[0] if row is not None else None
+        except sqlite3.Error:
+            return None
+        finally:
+            conn.close()
+
+    def _open_target(self):
+        with self._target_lock:
+            if self._target is None:
+                target = Source(self.target_path)
+                self._ensure_state_table(target)
+                self._target = target
+            return self._target
+
+    def close(self):
+        self._stop.set()
+        self._pause.clear()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+
+    # -- replication --------------------------------------------------------
+
+    def _copy_event_batch(self, src, dst):
+        # Events are copied in seq order and every batch commits atomically,
+        # so the target's event table is always a contiguous prefix.
+        with dst.transaction() as db:
+            have = db.execute('SELECT coalesce(max(seq),0) FROM events').fetchone()[0]
+        with src.transaction() as db:
+            rows = db.execute(
+                'SELECT seq,value FROM events WHERE seq>? ORDER BY seq LIMIT ?',
+                (have, MOVE_BATCH)).fetchall()
+        if not rows:
+            return 0
+        with dst.transaction(write=True) as db:
+            db.executemany('INSERT INTO events(seq,value) VALUES(?,?)', rows)
+        return len(rows)
+
+    def _sync_events(self, src, dst):
+        copied = 0
+        while True:
+            batch = self._copy_event_batch(src, dst)
+            copied += batch
+            if batch < MOVE_BATCH:
+                return copied
+
+    def _sync_scans(self, src, dst):
+        # Scan identifiers are immutable (a changed payload is rejected at the
+        # source), so only newly seen rounds need copying; their stored payload
+        # is copied verbatim to preserve retry/conflict semantics.
+        with src.transaction() as db:
+            rows = db.execute(
+                'SELECT scan_id,first,last,payload FROM scans').fetchall()
+        with dst.transaction() as db:
+            known = {row[0] for row in db.execute('SELECT scan_id FROM scans')}
+        missing = [row for row in rows if row[0] not in known]
+        for start in range(0, len(missing), MOVE_BATCH):
+            chunk = missing[start:start + MOVE_BATCH]
+            with dst.transaction(write=True) as db:
+                db.executemany(
+                    'INSERT OR IGNORE INTO scans(scan_id,first,last,payload) '
+                    'VALUES(?,?,?,?)', chunk)
+        return len(missing)
+
+    def _sync_acks(self, src, dst):
+        # The per-relay/generation filter receipts are part of the confirmed
+        # source state and must reach the target before it may take over.
+        with src.transaction() as db:
+            rows = db.execute(
+                'SELECT relay,epoch,seq FROM scan_acks').fetchall()
+        with dst.transaction() as db:
+            known = set(db.execute('SELECT relay,epoch,seq FROM scan_acks'))
+        missing = [row for row in rows if tuple(row) not in known]
+        for start in range(0, len(missing), MOVE_BATCH):
+            chunk = missing[start:start + MOVE_BATCH]
+            with dst.transaction(write=True) as db:
+                db.executemany(
+                    'INSERT OR IGNORE INTO scan_acks(relay,epoch,seq) '
+                    'VALUES(?,?,?)', chunk)
+        return len(missing)
+
+    def _sync_all(self, target):
+        self._sync_events(self.original, target)
+        self._sync_scans(self.original, target)
+        self._sync_acks(self.original, target)
+
+    def _verify_complete(self, target):
+        """Exact row-set equality for every table the source serves from."""
+        statements = (
+            'SELECT seq,value FROM events ORDER BY seq',
+            'SELECT scan_id,first,last,payload FROM scans ORDER BY scan_id',
+            'SELECT relay,epoch,seq FROM scan_acks ORDER BY relay,epoch,seq',
+        )
+        for statement in statements:
+            with self.original.transaction() as source_db, \
+                    target.transaction() as target_db:
+                source_rows = source_db.execute(statement).fetchall()
+                target_rows = target_db.execute(statement).fetchall()
+            if source_rows != target_rows:
+                return False
+        return True
+
+    def _replicate_loop(self):
+        while not self._stop.is_set():
+            if self._pause.is_set():
+                self._stop.wait(MOVE_IDLE_POLL)
+                continue
+            try:
+                target = self._open_target()
+                # Serialize against an activation-driven drain so two threads
+                # never apply the same batch to the target at once.
+                with self._sync_lock:
+                    copied = (self._sync_events(self.original, target)
+                              + self._sync_scans(self.original, target)
+                              + self._sync_acks(self.original, target))
+            except Exception:
+                # Read-only or unavailable target volume: keep serving the
+                # original and retry; no exception ever reaches request threads.
+                self._stop.wait(MOVE_FAULT_BACKOFF)
+                continue
+            self._stop.wait(MOVE_IDLE_POLL if copied == 0 else 0)
+
+    # -- operator API -------------------------------------------------------
+
+    def move_status(self):
+        if self.active == 'target':
+            return {'active': 'target', 'ready': True}
+        try:
+            target = self._target if self._target is not None else self._open_target()
+            ready = self._verify_complete(target)
+        except Exception:
+            ready = False
+        return {'active': 'original', 'ready': ready}
+
+    def _commit_cutover(self, target):
+        # The target marker is the durable linearization point: once this
+        # transaction commits the target is the effective source, even if the
+        # activating HTTP response is lost to a kill.
+        with target.transaction(write=True) as db:
+            db.execute(f'CREATE TABLE IF NOT EXISTS {MOVE_STATE_TABLE}'
+                        '(key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+            db.execute(f'INSERT OR REPLACE INTO {MOVE_STATE_TABLE}(key,value) '
+                       "VALUES('active','target')")
+            db.execute(f'INSERT OR REPLACE INTO {MOVE_STATE_TABLE}(key,value) '
+                       "VALUES('cutover_at',?)", (repr(time.time()),))
+        self.active = 'target'
+        self.serving = target
+        # Record the decision on the old member too, best effort; the target
+        # marker above is authoritative if this write cannot land.
+        try:
+            self._ensure_state_table(self.original)
+            with self.original.transaction(write=True) as db:
+                db.execute(f'INSERT OR REPLACE INTO {MOVE_STATE_TABLE}(key,value) '
+                           "VALUES('active','target')")
+        except sqlite3.Error:
+            pass
+        self._stop.set()
+
+    def activate_move(self):
+        """Switch serving to the target once it can stand alone.
+
+        A target that is missing any confirmed event, round record or ack
+        (or cannot be written) raises :class:`Conflict` -> HTTP 409 and the
+        original keeps serving.  Repeating the call after a committed cutover
+        is idempotent.
+        """
+        with self._activate_gate:
+            if self.active == 'target':
+                return {'active': 'target', 'ready': True}
+            self._pause.set()
+            try:
+                try:
+                    target = self._open_target()
+                except Exception as exc:
+                    raise Conflict('move target database is unavailable') from exc
+                # The sync lock excludes the background replicator for the whole
+                # drain; the write gate excludes serving mutations at the
+                # barrier.  Together they make the verify->marker->flip sequence
+                # a single linearization point.
+                with self._sync_lock:
+                    deadline = time.monotonic() + MOVE_CUTOVER_DEADLINE
+                    while True:
+                        try:
+                            with self._write_gate:
+                                # No serving mutation can commit while this
+                                # block runs; copy everything committed up to
+                                # the barrier and verify the exact replica.
+                                self._sync_all(target)
+                                if self._verify_complete(target):
+                                    self._commit_cutover(target)
+                                    return {'active': 'target', 'ready': True}
+                        except sqlite3.Error as exc:
+                            raise Conflict(
+                                f'move target cannot independently take over: {exc}') from exc
+                        if time.monotonic() >= deadline:
+                            raise Conflict(
+                                'move target has not replicated the confirmed source state')
+                        time.sleep(0.01)
+            finally:
+                if self.active != 'target':
+                    self._pause.clear()
+
+    # -- Source-compatible serving surface ----------------------------------
+
+    def page(self, after, relay=None, epoch=None):
+        return self.serving.page(after, relay=relay, epoch=epoch)
+
+    def append(self, value):
+        with self._write_gate:
+            return self.serving.append(value)
+
+    def scan(self, scan_id, values):
+        with self._write_gate:
+            return self.serving.scan(scan_id, values)
+
+    def scan_ranges(self, low, high):
+        return self.serving.scan_ranges(low, high)
+
+    def acknowledge(self, relay, epoch, rows):
+        with self._write_gate:
+            return self.serving.acknowledge(relay, epoch, rows)
 
 
 def _archive_records(blob, count):
