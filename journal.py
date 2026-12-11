@@ -3,14 +3,31 @@
 from contextlib import closing, contextmanager
 import json
 import sqlite3
+import time
+import uuid
+from threading import Lock
 
 PAGE = 16
 RESERVE = 64
 MAX_ID = (1 << 63) - 1
 RELAYS = ('a', 'b')
+COMPACT_CHUNK = 64
+CLAIMS = 2
 
 
 class Conflict(ValueError):
+    pass
+
+
+class FloorConflict(Conflict):
+    """Ordinary pagination tried to read history below the retained floor."""
+
+    def __init__(self, floor):
+        super().__init__('history compacted')
+        self.floor = floor
+
+
+class NotFound(LookupError):
     pass
 
 
@@ -79,15 +96,147 @@ class Source(Journal):
 
 
 class Sink(Journal):
+    def __init__(self, path):
+        super().__init__(path)
+        self.lock = Lock()
+        with closing(self.connect()) as db:
+            db.executescript('''
+                CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS claims(
+                    id TEXT PRIMARY KEY,
+                    after INTEGER NOT NULL,
+                    through INTEGER NOT NULL,
+                    open INTEGER NOT NULL DEFAULT 1);
+                INSERT OR IGNORE INTO meta VALUES('floor',0);
+            ''')
+            # FULL auto-vacuum lets compaction hand free pages back to the
+            # filesystem without a whole-database VACUUM on every request.
+            migrate = db.execute('PRAGMA auto_vacuum').fetchone()[0] != 1
+            if migrate:
+                db.execute('PRAGMA auto_vacuum=FULL')
+                db.execute('VACUUM')
+        if migrate:
+            self._checkpoint()
+
     @staticmethod
     def status(db):
         name, epoch = db.execute('SELECT name,epoch FROM relay').fetchone()
         (head,) = db.execute('SELECT coalesce(max(seq),0) FROM events').fetchone()
         return {'relay': name, 'epoch': epoch, 'head': head}
 
+    @staticmethod
+    def floor(db):
+        return db.execute("SELECT value FROM meta WHERE key='floor'").fetchone()[0]
+
+    @staticmethod
+    def protected(db):
+        """Events compaction must not remove: open claims and the replay tail."""
+        return ('SELECT 1 FROM claims c WHERE c.open=1 '
+                'AND events.seq>c.after AND events.seq<=c.through')
+
     def checkpoint(self):
         with self.transaction() as db:
             return self.status(db)
+
+    def page(self, after):
+        after = cursor(after)
+        with self.transaction() as db:
+            floor = self.floor(db)
+            if after < floor:
+                raise FloorConflict(floor)
+            return [list(entry) for entry in db.execute(
+                'SELECT seq,value FROM events WHERE seq>? ORDER BY seq LIMIT ?', (after, PAGE))]
+
+    def _checkpoint(self):
+        for attempt in range(50):
+            with closing(self.connect()) as db:
+                try:
+                    if db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0] == 0:
+                        return
+                except sqlite3.OperationalError:
+                    pass
+            time.sleep(.002)
+
+    def open_claim(self, after, through):
+        after, through = cursor(after), cursor(through)
+        if not 1 <= through - after <= RESERVE:
+            raise ValueError('claim must cover 1–64 events')
+        with self.transaction(write=True) as db:
+            state = self.status(db)
+            floor = self.floor(db)
+            if after < floor:
+                raise Conflict('claim range was compacted')
+            if through > state['head']:
+                raise Conflict('claim range is not fully acknowledged')
+            (held,) = db.execute('SELECT count(*) FROM claims WHERE open=1').fetchone()
+            if held >= CLAIMS:
+                raise Conflict('claim limit reached')
+            claim = uuid.uuid4().hex
+            db.execute('INSERT INTO claims VALUES(?,?,?,1)', (claim, after, through))
+            return {'id': claim}
+
+    def audit_page(self, claim, after=None):
+        if not isinstance(claim, str):
+            raise ValueError('claim id is required')
+        with self.transaction() as db:
+            row = db.execute('SELECT after,through FROM claims WHERE id=? AND open=1',
+                             (claim,)).fetchone()
+            if row is None:
+                raise NotFound('unknown claim')
+            start, through = row
+            after = start if after is None else cursor(after)
+            if not start <= after <= through:
+                raise ValueError('outside claim range')
+            return [list(entry) for entry in db.execute(
+                'SELECT seq,value FROM events WHERE seq>? AND seq<=? ORDER BY seq LIMIT ?',
+                (after, through, PAGE))]
+
+    def close_claim(self, claim):
+        if not isinstance(claim, str):
+            raise ValueError('claim id is required')
+        with self.transaction(write=True) as db:
+            row = db.execute('SELECT after,through FROM claims WHERE id=? AND open=1',
+                             (claim,)).fetchone()
+            if row is None:
+                raise NotFound('unknown claim')
+            db.execute('DELETE FROM claims WHERE id=?', (claim,))
+            # Compaction may have crossed this claim's range while it was open.
+            # Reclaim any of its bodies that are now below the floor and no
+            # longer covered by another open claim.
+            floor = self.floor(db)
+            db.execute(
+                f'DELETE FROM events WHERE seq>? AND seq<=? AND seq<=? '
+                f'AND NOT EXISTS ({self.protected(db)})', (row[0], row[1], floor))
+        self._checkpoint()
+        return {'closed': claim}
+
+    def compact(self, through):
+        through = cursor(through)
+        with self.lock:
+            with self.transaction(write=True) as db:
+                head = self.status(db)['head']
+                if through > head:
+                    raise Conflict('compaction exceeds acknowledged progress')
+                floor = self.floor(db)
+                if through <= floor:
+                    return {'floor': floor}
+            at = floor
+            while at < through:
+                high = min(at + COMPACT_CHUNK, through)
+                with self.transaction(write=True) as db:
+                    head = self.status(db)['head']
+                    # Retain the newest 16 acknowledged events so the current
+                    # relay can still replay them exactly after compaction.
+                    db.execute(
+                        f'DELETE FROM events WHERE seq>? AND seq<=? AND seq<=? '
+                        f'AND NOT EXISTS ({self.protected(db)})',
+                        (at, high, head - PAGE))
+                    db.execute("UPDATE meta SET value=? WHERE key='floor' AND value<?", (high, high))
+                self._checkpoint()
+                at = high
+            self._checkpoint()
+            with closing(self.connect()) as db:
+                return {'floor': self.floor(db)}
 
     def switch(self, expected, relay, reserved=False):
         cursor(expected)
@@ -175,8 +324,11 @@ class Sink(Journal):
             if (state['relay'], state['epoch']) != (relay, epoch):
                 raise Conflict('relay no longer owns delivery')
             head = state['head']
+            floor = self.floor(db)
             for seq, value in rows:
                 if seq <= head:
+                    if seq <= floor and seq <= head - PAGE:
+                        raise Conflict('replay is no longer retained')
                     prior = db.execute('SELECT value FROM events WHERE seq=?', (seq,)).fetchone()
                     if prior != (value,):
                         raise Conflict('replayed sequence differs from receipt')

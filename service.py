@@ -9,7 +9,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
-from journal import Conflict, PAGE, RELAYS, Sink, Source, reserved_range
+from journal import (Conflict, FloorConflict, NotFound, PAGE, RELAYS,
+                     Sink, Source, reserved_range)
 
 
 def request(address, path, obj=None):
@@ -107,6 +108,10 @@ class Handler(BaseHTTPRequestHandler):
             data, status = self.route(), 200
         except KeyError:
             data, status = {'error': 'unknown endpoint'}, 404
+        except NotFound as error:
+            data, status = {'error': str(error)}, 404
+        except FloorConflict as error:
+            data, status = {'error': str(error), 'floor': error.floor}, 409
         except Conflict as error:
             data, status = {'error': str(error)}, 409
         except (ValueError, RecursionError) as error:
@@ -160,6 +165,18 @@ class Handler(BaseHTTPRequestHandler):
             if action == ('POST', '/accept'):
                 body = self.payload()
                 return role.accept(body.get('relay'), body.get('epoch'), body.get('rows'))
+            if action == ('POST', '/audit/open'):
+                body = self.payload()
+                return role.open_claim(body.get('after'), body.get('through'))
+            if action == ('GET', '/audit/page'):
+                query = parse_qs(url.query)
+                after = query['after'][0] if 'after' in query else None
+                return role.audit_page(query.get('id', [None])[0],
+                                       None if after is None else int(after))
+            if action == ('POST', '/audit/close'):
+                return role.close_claim(self.payload().get('id'))
+            if action == ('POST', '/compact'):
+                return role.compact(self.payload().get('through'))
         if isinstance(role, Relay):
             if action == ('POST', '/stage'):
                 return role.stage()

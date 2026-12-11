@@ -163,5 +163,69 @@ def reserve_demo():
         reserve_scenario(source, sink, first, second, restarted)
 
 
+def compaction_scenario(source, sink, restarted):
+    wait(sink)
+
+    def emit(value):
+        return request(source, '/append', {'value': value})['seq'], value
+
+    sent = dict(emit(f'audit-{n}') for n in range(1, 8193))
+    relay = restarted('a', source)
+    while request(relay, '/stage', {})['staged']:
+        request(relay, '/send', {})
+    assert request(sink, '/checkpoint')['head'] == 8192
+
+    first = request(sink, '/audit/open', {'after': 1000, 'through': 1064})['id']
+    second = request(sink, '/audit/open', {'after': 1032, 'through': 1096})['id']
+    assert request(sink, f'/audit/page?id={first}&after=1000')[0][0] == 1001
+    assert request(sink, f'/audit/page?id={second}&after=1090')[0][0] == 1091
+    assert request(sink, '/compact', {'through': 4096}) == {'floor': 4096}
+    assert http_error(lambda: request(sink, '/page?after=0')) == 409
+
+    def drain(claim, at):
+        rows = []
+        while True:
+            page = request(sink, f'/audit/page?id={claim}&after={at}')
+            if not page:
+                return rows
+            rows.extend(page)
+            at = page[-1][0]
+
+    assert [r[0] for r in drain(first, 1000)] == list(range(1001, 1065))
+    assert [r[0] for r in drain(second, 1032)] == list(range(1033, 1097))
+    assert request(sink, '/compact', {'through': 8192}) == {'floor': 8192}
+    assert http_error(lambda: request(sink, '/page?after=8191')) == 409
+
+    # A fresh sink process reads the same floor, claims and delivery cursor.
+    reopened = restarted('sink')
+    assert http_error(lambda: request(reopened, '/page?after=8191')) == 409
+    assert request(reopened, '/audit/close', {'id': first}) == {'closed': first}
+    assert http_error(lambda: request(reopened, f'/audit/page?id={first}&after=1000')) == 404
+    assert request(reopened, f'/audit/page?id={second}&after=1090')[0][0] == 1091
+    # Only the newest 16 acknowledged events may replay after compaction.
+    assert request(reopened, '/accept', {'relay': 'a', 'epoch': 0,
+                                         'rows': [[8192, sent[8192]]]}) == {'head': 8192}
+    assert request(reopened, '/accept', {'relay': 'a', 'epoch': 0,
+                                         'rows': [[8193, 'audit-8193']]}) == {'head': 8193}
+    assert request(reopened, '/page?after=8192') == [[8193, 'audit-8193']]
+    print('Compaction reclaimed acknowledged history while two overlapping claims stayed readable')
+
+
+def compaction_demo():
+    with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+        root = Path(directory)
+        path = root / 'sink.sqlite'
+        source = stack.enter_context(local(Source(root / 'source.sqlite')))
+        sink = stack.enter_context(local(Sink(path)))
+        first = stack.enter_context(local(Relay('a', source, sink)))
+
+        def restarted(name, target='127.0.0.1:1'):
+            if name == 'sink':
+                return stack.enter_context(local(Sink(path)))
+            return stack.enter_context(local(Relay(name, target, sink)))
+
+        compaction_scenario(source, sink, restarted)
+
+
 if __name__ == '__main__':
     main(sys.argv[1:])
