@@ -78,6 +78,62 @@ def local(backend):
             thread.join()
 
 
+def http_error(call):
+    try:
+        call()
+    except HTTPError as error:
+        return error.code
+    raise AssertionError('request unexpectedly succeeded')
+
+
+def reserve_scenario(source, sink, first, second, restarted):
+    for address in (source, sink, first, second):
+        wait(address)
+
+    def emit(value):
+        return request(source, '/append', {'value': value})['seq'], value
+
+    sent = dict(emit(f'prior-{n}') for n in range(1, 51))
+    assert request(first, '/stage', {}) == {'staged': 16}
+    assert request(first, '/send', {}) == {'head': 16}
+    assert request(second, '/reserve', {'expected': 0, 'after': 32, 'through': 50}) == {
+        'expected': 0, 'after': 32, 'through': 50}
+    assert request(second, '/reserve', {'expected': 0, 'after': 32, 'through': 50}) == {
+        'expected': 0, 'after': 32, 'through': 50}
+
+    # The standby now loses its route to the source before the gap is filled.
+    assert http_error(lambda: request(sink, '/switch', {'expected': 0, 'relay': 'b', 'reserved': True})) == 409
+    assert request(sink, '/checkpoint') == {'relay': 'a', 'epoch': 0, 'head': 16}
+    assert request(first, '/stage', {}) == {'staged': 16}
+    assert request(first, '/send', {}) == {'head': 32}
+    assert request(first, '/stage', {}) == {'staged': 16}
+    assert request(sink, '/switch', {'expected': 0, 'relay': 'b', 'reserved': True}) == {
+        'relay': 'b', 'epoch': 1, 'head': 32}
+    assert http_error(lambda: request(first, '/send', {})) == 409
+
+    # Reopen the new primary on the sink's durable reservation alone.
+    isolated = restarted('b')
+    assert request(isolated, '/stage', {}) == {'staged': 16}
+    assert request(isolated, '/send', {}) == {'head': 48}
+    assert request(isolated, '/stage', {}) == {'staged': 2}
+    assert request(isolated, '/send', {}) == {'head': 50}
+    assert http_error(lambda: request(isolated, '/stage', {})) == 503
+    assert request(sink, '/checkpoint') == {'relay': 'b', 'epoch': 1, 'head': 50}
+
+    # Reconnected, a restarted primary resumes at the source after the reservation.
+    connected = restarted('b', source)
+    assert request(connected, '/stage', {}) == {'staged': 0}
+    extra = dict(emit(f'after-{n}') for n in range(4))
+    sent.update(extra)
+    assert request(connected, '/stage', {}) == {'staged': 4}
+    assert request(connected, '/send', {}) == {'head': 54}
+    events = []
+    for offset in range(0, 54, 16):
+        events.extend(request(sink, f'/page?after={offset}'))
+    assert events == [[n, sent[n]] for n in range(1, 55)]
+    print('Reserved handoff stayed deliverable through 50 with the source cut, then resumed at the source')
+
+
 def main(addresses=()):
     if len(addresses) == 4:
         scenario(*addresses)
@@ -90,6 +146,21 @@ def main(addresses=()):
             scenario(source, sink, *relays)
     else:
         raise SystemExit('usage: demo.py [SOURCE SINK FIRST_RELAY SECOND_RELAY]')
+
+
+def reserve_demo():
+    with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+        root = Path(directory)
+        source = stack.enter_context(local(Source(root / 'source.sqlite')))
+        sink = stack.enter_context(local(Sink(root / 'sink.sqlite')))
+        first = stack.enter_context(local(Relay('a', source, sink)))
+        second = stack.enter_context(local(Relay('b', source, sink)))
+
+        def restarted(name, target='127.0.0.1:1'):
+            # A fresh process keeps only its configuration; durable state is in the sink.
+            return stack.enter_context(local(Relay(name, target, sink)))
+
+        reserve_scenario(source, sink, first, second, restarted)
 
 
 if __name__ == '__main__':

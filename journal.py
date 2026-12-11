@@ -1,9 +1,11 @@
 """A durable source journal and a fenced downstream ingestion cursor."""
 
 from contextlib import closing, contextmanager
+import json
 import sqlite3
 
 PAGE = 16
+RESERVE = 64
 MAX_ID = (1 << 63) - 1
 RELAYS = ('a', 'b')
 
@@ -25,6 +27,15 @@ def body(value):
     return value
 
 
+def reserved_range(expected, after, through):
+    cursor(expected)
+    cursor(after)
+    cursor(through)
+    if not 1 <= through - after <= RESERVE:
+        raise ValueError('reservation must cover 1–64 events')
+    return expected, after, through
+
+
 class Journal:
     def __init__(self, path):
         self.path = path
@@ -34,6 +45,13 @@ class Journal:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS relay(id INTEGER PRIMARY KEY CHECK(id=1), name TEXT, epoch INTEGER);
+                CREATE TABLE IF NOT EXISTS reserve(
+                    relay TEXT PRIMARY KEY,
+                    expected INTEGER NOT NULL,
+                    after INTEGER NOT NULL,
+                    through INTEGER NOT NULL,
+                    rows TEXT NOT NULL,
+                    active INTEGER NOT NULL DEFAULT 0);
                 INSERT OR IGNORE INTO relay VALUES(1,'a',0);
             ''')
 
@@ -71,7 +89,7 @@ class Sink(Journal):
         with self.transaction() as db:
             return self.status(db)
 
-    def switch(self, expected, relay):
+    def switch(self, expected, relay, reserved=False):
         cursor(expected)
         if relay not in RELAYS:
             raise ValueError('unknown relay')
@@ -79,9 +97,65 @@ class Sink(Journal):
             current = self.status(db)
             if current['epoch'] != expected:
                 raise Conflict('stale takeover')
+            if reserved:
+                row = db.execute('SELECT expected,after FROM reserve WHERE relay=?',
+                                 (relay,)).fetchone()
+                if row is None or row[0] != expected:
+                    raise Conflict('target relay holds no reservation for this generation')
+                if current['head'] < row[1]:
+                    raise Conflict('sink has not reached the reserved start')
+                db.execute('UPDATE reserve SET active=1 WHERE relay=?', (relay,))
             if current['relay'] != relay:
+                db.execute('DELETE FROM reserve WHERE relay<>?', (relay,))
+                if not reserved:
+                    db.execute('DELETE FROM reserve WHERE relay=?', (relay,))
                 db.execute('UPDATE relay SET name=?,epoch=?', (relay, cursor(expected + 1)))
             return self.status(db)
+
+    def inspect(self, relay):
+        if relay not in RELAYS:
+            raise ValueError('unknown relay')
+        with self.transaction() as db:
+            state = self.status(db)
+            row = db.execute('SELECT expected,after,through,rows,active FROM reserve WHERE relay=?',
+                             (relay,)).fetchone()
+            held = None
+            if row is not None:
+                expected, after, through, rows, active = row
+                held = {'expected': expected, 'after': after, 'through': through,
+                        'rows': json.loads(rows), 'active': bool(active)}
+            return {**state, 'reservation': held}
+
+    def reserve(self, relay, expected, after, through, rows):
+        expected, after, through = reserved_range(expected, after, through)
+        if relay not in RELAYS:
+            raise ValueError('unknown relay')
+        if not isinstance(rows, list) or len(rows) != through - after:
+            raise ValueError('reservation rows do not match range')
+        previous = after
+        for row in rows:
+            if not isinstance(row, list) or len(row) != 2:
+                raise ValueError('invalid event')
+            seq = cursor(row[0])
+            body(row[1])
+            if seq != previous + 1:
+                raise ValueError('reservation is not contiguous')
+            previous = seq
+        with self.transaction(write=True) as db:
+            state = self.status(db)
+            if state['relay'] == relay:
+                raise Conflict('primary relay cannot reserve')
+            if state['epoch'] != expected:
+                raise Conflict('stale reservation generation')
+            prior = db.execute('SELECT expected,after,through FROM reserve WHERE relay=?', (relay,)).fetchone()
+            if prior is not None and prior[0] == expected:
+                if (prior[1], prior[2]) != (after, through):
+                    raise Conflict('reservation already held for this generation')
+                return {'expected': expected, 'after': after, 'through': through}
+            db.execute('DELETE FROM reserve WHERE relay=?', (relay,))
+            db.execute('INSERT INTO reserve(relay,expected,after,through,rows,active) VALUES(?,?,?,?,?,0)',
+                       (relay, expected, after, through, json.dumps(rows)))
+            return {'expected': expected, 'after': after, 'through': through}
 
     def accept(self, relay, epoch, rows):
         cursor(epoch)
