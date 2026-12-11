@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
 from journal import (Conflict, FloorConflict, NotFound, PAGE, RELAYS,
-                     Sink, Source, reserved_range)
+                     SCAN_REQUEST_LIMIT, Sink, Source, reserved_range)
 
 
 def request(address, path, obj=None):
@@ -38,24 +38,46 @@ class Relay:
             return None
         return [row for row in held['rows'] if row[0] > state['head']]
 
+    def scan_ranges(self, low, high):
+        return request(self.source, f'/scan/ranges?from={low}&to={high}')
+
     def stage(self):
         with self.lock:
             state = self.view()
             if state['relay'] != self.name:
                 raise Conflict('standby relay cannot stage delivery')
             rows = self.suffix(state)
+            scans = []
             if not rows:
-                rows = request(self.source, f"/page?after={state['head']}")
+                rows = request(self.source,
+                               f"/page?after={state['head']}&relay={self.name}"
+                               f"&epoch={state['epoch']}")
+                if rows:
+                    scans = self.scan_ranges(rows[0][0], rows[-1][0])
             rows = rows[:PAGE]
-            self.pending = {'relay': self.name, 'epoch': state['epoch'], 'rows': rows} if rows else None
+            self.pending = ({'relay': self.name, 'epoch': state['epoch'],
+                             'rows': rows, 'scans': scans} if rows else None)
             return {'staged': len(rows)}
 
     def send(self):
         with self.lock:
             if self.pending is None:
                 raise Conflict('no staged batch')
-            delivered = request(self.sink, '/accept', self.pending)
+            pending = self.pending
+            delivered = request(self.sink, '/accept', pending)
             self.pending = None
+            if pending.get('scans'):
+                # Tell the source which round bodies this generation has
+                # confirmed, so a restarted same identity/generation pages
+                # only the fragments still missing. The sink receipt is the
+                # durable delivery guarantee; a lost acknowledgement heals
+                # through exact replay and the next acknowledgement.
+                try:
+                    request(self.source, '/scan/ack', {
+                        'relay': pending['relay'], 'epoch': pending['epoch'],
+                        'rows': pending['rows']})
+                except (HTTPError, URLError, TimeoutError, HTTPException, OSError):
+                    pass
             return delivered
 
     def reserve(self, expected, after, through):
@@ -74,8 +96,10 @@ class Relay:
             if state['relay'] == self.name:
                 raise Conflict('primary relay cannot reserve')
             rows = self.fetch_range(after, through)
+            scans = self.scan_ranges(after + 1, through)
             return request(self.sink, '/reserve', {'relay': self.name, 'expected': expected,
-                                                   'after': after, 'through': through, 'rows': rows})
+                                                   'after': after, 'through': through,
+                                                   'rows': rows, 'scans': scans})
 
     def fetch_range(self, after, through):
         rows, at = [], after
@@ -144,9 +168,30 @@ class Handler(BaseHTTPRequestHandler):
         if action == ('GET', '/health'):
             return {'ready': True}
         if action == ('GET', '/page') and isinstance(role, (Source, Sink)):
-            return role.page(int(parse_qs(url.query).get('after', ['0'])[0]))
+            query = parse_qs(url.query)
+            after = int(query.get('after', ['0'])[0])
+            if isinstance(role, Source):
+                relay = query.get('relay', [None])[0]
+                epoch_raw = query.get('epoch', [None])[0]
+                epoch = None if epoch_raw is None else int(epoch_raw)
+                return role.page(after, relay=relay, epoch=epoch)
+            return role.page(after)
         if isinstance(role, Source) and action == ('POST', '/append'):
             return {'seq': role.append(self.payload().get('value'))}
+        if isinstance(role, Source) and action == ('POST', '/scan'):
+            body = self.payload(limit=SCAN_REQUEST_LIMIT)
+            return role.scan(body.get('scanId'), body.get('values'))
+        if isinstance(role, Source) and action == ('GET', '/scan/ranges'):
+            query = parse_qs(url.query)
+            try:
+                low = int(query['from'][0])
+                high = int(query['to'][0])
+            except (KeyError, IndexError, ValueError):
+                raise ValueError('scan range requires from and to')
+            return role.scan_ranges(low, high)
+        if isinstance(role, Source) and action == ('POST', '/scan/ack'):
+            body = self.payload()
+            return role.acknowledge(body.get('relay'), body.get('epoch'), body.get('rows'))
         if isinstance(role, Sink):
             if action == ('GET', '/checkpoint'):
                 return role.checkpoint()
@@ -161,10 +206,11 @@ class Handler(BaseHTTPRequestHandler):
             if action == ('POST', '/reserve'):
                 body = self.payload(limit=1 << 20)
                 return role.reserve(body.get('relay'), body.get('expected'), body.get('after'),
-                                    body.get('through'), body.get('rows'))
+                                    body.get('through'), body.get('rows'), body.get('scans'))
             if action == ('POST', '/accept'):
                 body = self.payload()
-                return role.accept(body.get('relay'), body.get('epoch'), body.get('rows'))
+                return role.accept(body.get('relay'), body.get('epoch'), body.get('rows'),
+                                   body.get('scans'))
             if action == ('POST', '/audit/open'):
                 body = self.payload()
                 return role.open_claim(body.get('after'), body.get('through'))
@@ -194,6 +240,7 @@ def main():
     parser.add_argument('target')
     parser.add_argument('--sink')
     parser.add_argument('--bind', default='127.0.0.1')
+    parser.add_argument('--port', type=int, default=8080)
     args = parser.parse_args()
     if args.role in RELAYS and not args.sink:
         parser.error('relays require --sink')
@@ -201,7 +248,7 @@ def main():
         backend = Relay(args.role, args.target, args.sink)
     else:
         backend = (Source if args.role == 'source' else Sink)(args.target)
-    with ThreadingHTTPServer((args.bind, 8080), Handler) as server:
+    with ThreadingHTTPServer((args.bind, args.port), Handler) as server:
         server.backend = backend
         server.serve_forever()
 
