@@ -1,11 +1,14 @@
 """A durable source journal and a fenced downstream ingestion cursor."""
 
+from array import array
 from contextlib import closing, contextmanager
 import json
 import re
 import sqlite3
+import tempfile
 import time
 import uuid
+import zlib
 from threading import Lock
 
 PAGE = 16
@@ -14,6 +17,14 @@ MAX_ID = (1 << 63) - 1
 RELAYS = ('a', 'b')
 COMPACT_CHUNK = 64
 CLAIMS = 2
+
+ARCHIVE_MAGIC = b'QD4\x01'
+ARCHIVE_BLOCKS = 128
+ARCHIVE_RECORDS = 1024
+ARCHIVE_BODY = 526336
+ARCHIVE_MAX_SEQ = (1 << 64) - 1
+RECONCILE_MAX = 65536
+RECONCILE_BUFFER = 65536
 
 SCAN_MIN = 17
 SCAN_MAX = 64
@@ -59,6 +70,23 @@ def reserved_range(expected, after, through):
     if not 1 <= through - after <= RESERVE:
         raise ValueError('reservation must cover 1–64 events')
     return expected, after, through
+
+
+def _read_exact(stream, size):
+    """Read up to ``size`` bytes from a forward-only stream.
+
+    Short reads are not EOF; only an empty read ends the stream.  A short
+    result therefore means the stream ended in the middle of a field.  The
+    buffer is grown in place so a stream that dribbles a byte at a time cannot
+    blow up the reader's memory.
+    """
+    buf = bytearray()
+    while len(buf) < size:
+        chunk = stream.read(size - len(buf))
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return bytes(buf)
 
 
 def scan_descriptors(value):
@@ -220,6 +248,36 @@ class Source(Journal):
     def append(self, value):
         with self.transaction(write=True) as db:
             return db.execute('INSERT INTO events(value) VALUES(?)', (body(value),)).lastrowid
+
+
+def _archive_records(blob, count):
+    """Split one block's body area into raw record bodies.
+
+    Returns ``None`` when the record count, a length prefix, the UTF-8, the
+    leftover bytes or an ``/append`` body rule is invalid: the block itself is
+    then unusable, but the rest of the archive may still testify.
+    """
+    records = []
+    pos, size = 0, len(blob)
+    for _ in range(count):
+        if pos + 2 > size:
+            return None
+        length = (blob[pos] << 8) | blob[pos + 1]
+        pos += 2
+        if pos + length > size:
+            return None
+        raw = blob[pos:pos + length]
+        pos += length
+        try:
+            text = raw.decode('utf-8')
+        except UnicodeDecodeError:
+            return None
+        if not 1 <= len(text) <= 128:
+            return None
+        records.append(raw)
+    if pos != size:
+        return None
+    return records
 
 
 class Sink(Journal):
@@ -529,3 +587,168 @@ class Sink(Journal):
                 else:
                     raise Conflict('delivery would skip an event')
             return {'head': self.advance_public(db)}
+
+    def reconcile(self, archive, after, through, output):
+        """Verify an offline archive against the sink's public receipts.
+
+        ``(after, through]`` covers up to 65536 existing sequences.  The range
+        is checked against the public state captured *before* the first archive
+        read, so events confirmed while the archive is still arriving neither
+        extend the range nor change the reported head.  Nothing is written to
+        ``output`` unless the entire archive is structurally sound and every
+        sequence in the range reconciles; a failure reports the smallest bad
+        sequence as ``Conflict("missing:<seq>")`` or ``Conflict("mismatch:<seq>")``.
+        """
+        after, through = cursor(after), cursor(through)
+        if not 1 <= through - after <= RECONCILE_MAX:
+            raise ValueError('reconcile range must cover 1–65536 events')
+
+        # Capture the public frontier before the archive is read.  The stream
+        # can block indefinitely, so no transaction is held across a read.
+        with self.transaction() as db:
+            floor = self.floor(db)
+            head = self.public_head(db)
+        if through > head:
+            raise Conflict('unconfirmed')
+
+        size = through - after
+        # Reconcile bodies are variable length, so they are spooled to an
+        # anonymous temp file and only per-sequence metadata stays resident.
+        status = bytearray(size)                 # 0 absent, 1 present, 2 conflict
+        offsets = array('q', bytes(8 * size))
+        lengths = array('H', bytes(2 * size))
+        spool = tempfile.TemporaryFile()
+        end = 0
+
+        def stored(seq):
+            index = seq - after - 1
+            spool.seek(offsets[index])
+            return spool.read(lengths[index])
+
+        def remember(seq, raw):
+            nonlocal end
+            index = seq - after - 1
+            state = status[index]
+            if state == 0:
+                spool.seek(end)
+                spool.write(raw)
+                offsets[index] = end
+                lengths[index] = len(raw)
+                status[index] = 1
+                end += len(raw)
+            elif state == 1 and stored(seq) != raw:
+                status[index] = 2
+
+        try:
+            if _read_exact(archive, len(ARCHIVE_MAGIC)) != ARCHIVE_MAGIC:
+                raise ValueError('invalid archive magic')
+            # Parse every block before deciding anything: a structural fault
+            # anywhere makes the whole archive invalid, even if the bad block
+            # falls outside (after, through].
+            blocks = 0
+            while True:
+                header = _read_exact(archive, 14)
+                if not header:
+                    break
+                if len(header) < 14:
+                    raise ValueError('truncated archive block header')
+                first = int.from_bytes(header[0:8], 'big')
+                count = int.from_bytes(header[8:10], 'big')
+                nbytes = int.from_bytes(header[10:14], 'big')
+                if not 1 <= count <= ARCHIVE_RECORDS:
+                    raise ValueError('invalid archive record count')
+                if nbytes > ARCHIVE_BODY:
+                    raise ValueError('invalid archive body size')
+                if first < 1 or first + count - 1 > ARCHIVE_MAX_SEQ:
+                    raise ValueError('invalid archive sequence range')
+                blocks += 1
+                if blocks > ARCHIVE_BLOCKS:
+                    raise ValueError('too many archive blocks')
+                area = _read_exact(archive, nbytes)
+                if len(area) < nbytes:
+                    raise ValueError('truncated archive block body')
+                checksum = _read_exact(archive, 4)
+                if len(checksum) < 4:
+                    raise ValueError('truncated archive block checksum')
+                # A complete block with a bad CRC cannot testify, but its
+                # neighbours still can.
+                if zlib.crc32(area) & 0xffffffff != int.from_bytes(checksum, 'big'):
+                    continue
+                # Blocks entirely outside the requested interval can never
+                # testify, so avoid splitting their bodies record by record.
+                if first > through or first + count - 1 <= after:
+                    continue
+                records = _archive_records(area, count)
+                if records is None:
+                    continue
+                for offset, raw in enumerate(records):
+                    seq = first + offset
+                    if after < seq <= through:
+                        remember(seq, raw)
+
+            error = None
+
+            def note(seq, kind):
+                nonlocal error
+                if error is None or seq < error[0]:
+                    error = (seq, kind)
+
+            emitted = 0
+            with tempfile.TemporaryFile() as rows:
+                def emit(seq, value):
+                    nonlocal emitted
+                    line = json.dumps([seq, value], ensure_ascii=False)
+                    rows.write(line.encode('utf-8') + b'\n')
+                    emitted += 1
+
+                # Sequences at or below the floor are gone from ordinary
+                # storage; the archive alone must supply them.  Any retained
+                # audit-claim or replay-tail copy is intentionally ignored.
+                split = min(through, floor)
+                for seq in range(after + 1, split + 1):
+                    state = status[seq - after - 1]
+                    if state == 0:
+                        note(seq, 'missing')
+                    elif state == 2:
+                        note(seq, 'mismatch')
+                    else:
+                        emit(seq, stored(seq).decode('utf-8'))
+
+                # Sequences above the floor use the sink receipt as truth;
+                # the archive may be absent, but a differing valid body is a
+                # mismatch.  One read transaction gives a consistent view of
+                # the receipt while the (already-captured) head is reported.
+                at = max(after, split)
+                with self.transaction() as db:
+                    while at < through:
+                        batch = db.execute(
+                            'SELECT seq,value FROM events WHERE seq>? AND seq<=? '
+                            'ORDER BY seq LIMIT 256', (at, through)).fetchall()
+                        if not batch:
+                            for seq in range(at + 1, through + 1):
+                                note(seq, 'missing')
+                            break
+                        for seq, value in batch:
+                            for gap in range(at + 1, seq):
+                                note(gap, 'missing')
+                            state = status[seq - after - 1]
+                            if state == 2:
+                                note(seq, 'mismatch')
+                            elif state == 1 and stored(seq) != value.encode('utf-8'):
+                                note(seq, 'mismatch')
+                            else:
+                                emit(seq, value)
+                            at = seq
+
+                if error is not None:
+                    raise Conflict(f'{error[1]}:{error[0]}')
+
+                rows.seek(0)
+                while True:
+                    chunk = rows.read(RECONCILE_BUFFER)
+                    if not chunk:
+                        break
+                    output.write(chunk)
+            return {'rows': emitted, 'head': head, 'floor': floor}
+        finally:
+            spool.close()
