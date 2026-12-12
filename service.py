@@ -9,9 +9,9 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
-from journal import (Conflict, FloorConflict, NotFound, PAGE, RELAYS,
+from journal import (Conflict, FloorConflict, Gone, NotFound, PAGE, RELAYS,
                      SCAN_REQUEST_LIMIT, Sink, Source, SourceMove,
-                     reserved_range)
+                     WithdrawUncertain, reserved_range)
 
 
 def request(address, path, obj=None):
@@ -135,10 +135,14 @@ class Handler(BaseHTTPRequestHandler):
             data, status = {'error': 'unknown endpoint'}, 404
         except NotFound as error:
             data, status = {'error': str(error)}, 404
+        except Gone as error:
+            data, status = {'error': str(error)}, 410
         except FloorConflict as error:
             data, status = {'error': str(error), 'floor': error.floor}, 409
         except Conflict as error:
             data, status = {'error': str(error)}, 409
+        except WithdrawUncertain as error:
+            data, status = {'error': str(error)}, 503
         except (ValueError, RecursionError) as error:
             data, status = {'error': str(error)}, 400
         except HTTPError as error:
@@ -189,7 +193,12 @@ class Handler(BaseHTTPRequestHandler):
             return {'seq': role.append(self.payload().get('value'))}
         if isinstance(role, (Source, SourceMove)) and action == ('POST', '/scan'):
             body = self.payload(limit=SCAN_REQUEST_LIMIT)
-            return role.scan(body.get('scanId'), body.get('values'))
+            withdrawable = body.get('withdrawable', False)
+            if not isinstance(withdrawable, bool):
+                raise ValueError('withdrawable must be a boolean')
+            return role.scan(body.get('scanId'), body.get('values'), withdrawable)
+        if isinstance(role, (Source, SourceMove)) and action == ('POST', '/scan/withdraw'):
+            return role.withdraw(self.payload().get('scanId'))
         if isinstance(role, (Source, SourceMove)) and action == ('GET', '/scan/ranges'):
             query = parse_qs(url.query)
             try:
@@ -220,6 +229,8 @@ class Handler(BaseHTTPRequestHandler):
                 body = self.payload()
                 return role.accept(body.get('relay'), body.get('epoch'), body.get('rows'),
                                    body.get('scans'))
+            if action == ('POST', '/scan/withdraw'):
+                return role.withdraw(self.payload().get('scanId'))
             if action == ('POST', '/audit/open'):
                 body = self.payload()
                 return role.open_claim(body.get('after'), body.get('through'))
@@ -247,7 +258,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('role', choices=('source', 'sink', *RELAYS))
     parser.add_argument('target')
-    parser.add_argument('--sink')
+    parser.add_argument('--sink',
+                        help='receiver address (HOST:PORT); sources use it to '
+                             'coordinate POST /scan/withdraw')
     parser.add_argument('--move-to', dest='move_to', default=None,
                         help='replicate the source into this target database '
                              'and migrate it via /source-move/activate')
@@ -261,8 +274,9 @@ def main():
     if args.role in RELAYS:
         backend = Relay(args.role, args.target, args.sink)
     elif args.role == 'source':
-        backend = (SourceMove(args.target, args.move_to) if args.move_to
-                   else Source(args.target))
+        backend = (SourceMove(args.target, args.move_to, sink_address=args.sink)
+                   if args.move_to
+                   else Source(args.target, sink_address=args.sink))
     else:
         backend = Sink(args.target)
     with ThreadingHTTPServer((args.bind, args.port), Handler) as server:

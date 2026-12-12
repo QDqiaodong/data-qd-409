@@ -1,14 +1,17 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import http.client
+import io
+import json
 from pathlib import Path
 import sys
 import tempfile
-from threading import Barrier, Thread
+from threading import Barrier, Event, Thread
 import time
 from urllib.error import HTTPError, URLError
 
-from journal import PAGE, Sink, Source
+from journal import PAGE, Conflict, Sink, Source
 from service import Handler, Relay, request
 
 
@@ -380,8 +383,382 @@ def scan_demo():
                           harness['second'], harness['restart'])
 
 
+# ---------------------------------------------------------------------------
+# Withdrawal acceptance: a voided partial round is revoked and delivery moves
+# past it, with explicit faults that distinguish "final batch never arrived"
+# from "final batch went public but its reply was lost".
+# ---------------------------------------------------------------------------
+
+class ProxyHandler(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
+    def log_message(self, *args):
+        pass
+
+    def _forward(self):
+        proxy = self.server.proxy
+        length = int(self.headers.get('Content-Length', '0') or 0)
+        body = self.rfile.read(length) if length else None
+        if self.command == 'POST' and self.path.split('?', 1)[0] == '/scan/withdraw':
+            proxy.seen.set()
+        if proxy.mode == 'drop-request':
+            # The request never reaches the upstream receiver; closing without
+            # a reply makes the relay's /send surface a transport 503.
+            self.close_connection = True
+            return
+        host, port = proxy.upstream
+        upstream = http.client.HTTPConnection(host, port, timeout=10)
+        try:
+            headers = {}
+            if self.headers.get('Content-Type'):
+                headers['Content-Type'] = self.headers['Content-Type']
+            upstream.request(self.command, self.path, body=body, headers=headers)
+            response = upstream.getresponse()
+            data = response.read()
+            status, content_type = response.status, response.getheader('Content-Type')
+        finally:
+            upstream.close()
+        if proxy.mode == 'drop-response':
+            # The upstream has fully processed the request (the final batch
+            # committed); only the client-facing reply is destroyed.
+            self.close_connection = True
+            return
+        if proxy.mode == 'hold-response' and self.path.split('?', 1)[0] == '/scan/withdraw':
+            proxy.gate.wait(10)
+        self.send_response(status)
+        if content_type:
+            self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    do_GET = _forward
+    do_POST = _forward
+
+
+class FaultProxy:
+    """A forwarding proxy with controllable request/reply delivery faults."""
+
+    def __init__(self, upstream):
+        host, port = upstream.split(':')
+        self.upstream = (host, int(port))
+        self.mode = 'ok'
+        self.gate = Event()
+        self.seen = Event()
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), ProxyHandler)
+        self.server.proxy = self
+        self.thread = Thread(target=self.server.serve_forever,
+                             kwargs={'poll_interval': .02}, daemon=True)
+        self.thread.start()
+        self.address = f'127.0.0.1:{self.server.server_address[1]}'
+
+    def release(self):
+        self.gate.set()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+
+@contextmanager
+def server_on(backend):
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    server.backend = backend
+    thread = Thread(target=server.serve_forever, kwargs={'poll_interval': .02},
+                    daemon=True)
+    thread.start()
+    try:
+        yield server, f'127.0.0.1:{server.server_address[1]}'
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def error_payload(call):
+    try:
+        call()
+    except HTTPError as error:
+        with error:
+            return error.code, json.load(error)
+    raise AssertionError('request unexpectedly succeeded')
+
+
+def drain_address(address):
+    rows, at = [], 0
+    while True:
+        page = request(address, f'/page?after={at}')
+        if not page:
+            return rows
+        rows.extend(page)
+        at = page[-1][0]
+
+
+def drain_claim(address, claim, after):
+    rows = []
+    while True:
+        page = request(address, f'/audit/page?id={claim}&after={after}')
+        if not page:
+            return rows
+        rows.extend(page)
+        after = page[-1][0]
+
+
+def prepare_blocked_withdraw_round(source, relay, scan_id='wd-round', count=35):
+    """Public event 1, a withdrawable round with two sent 16-row batches and
+    a staged final batch (round tail plus the ordinary event right after it)."""
+    ordinary = 'ordinary-before-void'
+    assert request(source, '/append', {'value': ordinary})['seq'] == 1
+    assert request(relay, '/stage', {}) == {'staged': 1}
+    assert request(relay, '/send', {}) == {'head': 1}
+    values = [f'sample-{n:02d}-' + ('z' * 20) for n in range(count)]
+    rng = request(source, '/scan',
+                  {'scanId': scan_id, 'values': values, 'withdrawable': True})
+    assert rng == {'first': 2, 'last': count + 1}, rng
+    assert request(relay, '/stage', {}) == {'staged': 16}
+    assert request(relay, '/send', {}) == {'head': 1}
+    assert request(relay, '/stage', {}) == {'staged': 16}
+    assert request(relay, '/send', {}) == {'head': 1}
+    extra = 'ordinary-after-round'
+    assert request(source, '/append', {'value': extra})['seq'] == count + 2
+    assert request(relay, '/stage', {}) == {'staged': 4}
+    return ordinary, values, extra
+
+
+def withdraw_case_final_batch_missing():
+    with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+        root = Path(directory)
+        sink_server, sink = stack.enter_context(server_on(Sink(root / 'sink.sqlite')))
+        source_server, source = stack.enter_context(server_on(
+            Source(root / 'source.sqlite', sink_address=sink)))
+        relay_proxy = FaultProxy(sink)
+        stack.callback(relay_proxy.close)
+        _relay_server, relay = stack.enter_context(
+            server_on(Relay('a', source, relay_proxy.address)))
+        scan_id = 'wd-missing'
+        ordinary, values, extra = prepare_blocked_withdraw_round(source, relay, scan_id)
+
+        # Fault A: the staged final batch is dropped before reaching the sink.
+        relay_proxy.mode = 'drop-request'
+        started = time.monotonic()
+        code = http_error(lambda: request(relay, '/send', {}))
+        assert code == 503, code
+        assert time.monotonic() - started < 3.0
+        assert request(sink, '/checkpoint') == {'relay': 'a', 'epoch': 0, 'head': 1}
+
+        # The withdrawal decision reaches the sink but its reply is destroyed.
+        lost = FaultProxy(sink)
+        stack.callback(lost.close)
+        lost.mode = 'drop-response'
+        source_server.backend = Source(root / 'source.sqlite',
+                                        sink_address=lost.address)
+        assert http_error(lambda: request(source, '/scan/withdraw',
+                                          {'scanId': scan_id})) == 503
+        # The receiver nevertheless committed the withdrawal and crossed [2,36].
+        assert request(sink, '/checkpoint')['head'] == 36
+
+        # Force-reopen source and sink from their durable SQLite files.
+        lost.close()
+        sink_server.backend = Sink(root / 'sink.sqlite')
+        source_server.backend = Source(root / 'source.sqlite', sink_address=sink)
+        interval = {'scanId': scan_id, 'first': 2, 'last': 36}
+        assert request(source, '/scan/withdraw', {'scanId': scan_id}) == interval
+        assert request(source, '/scan/withdraw', {'scanId': scan_id}) == interval
+
+        # The withdrawn id's identical scan retry is Gone; any rewrite conflicts.
+        assert http_error(lambda: request(source, '/scan', {
+            'scanId': scan_id, 'values': values, 'withdrawable': True})) == 410
+        assert http_error(lambda: request(source, '/scan', {
+            'scanId': scan_id, 'values': values, 'withdrawable': False})) == 409
+        changed = list(values)
+        changed[0] = changed[0] + '!'
+        assert http_error(lambda: request(source, '/scan', {
+            'scanId': scan_id, 'values': changed, 'withdrawable': True})) == 409
+
+        # Release the stale late final batch: the whole batch is rejected.
+        relay_proxy.mode = 'ok'
+        code, body = error_payload(lambda: request(relay, '/send', {}))
+        assert code == 409, (code, body)
+        assert 'withdrawn' in body.get('error', '')
+
+        # The trailing normal event is re-staged alone and delivered in order.
+        assert request(relay, '/stage', {}) == {'staged': 1}
+        assert request(relay, '/send', {}) == {'head': 37}
+        assert request(sink, '/checkpoint') == {'relay': 'a', 'epoch': 0, 'head': 37}
+        assert drain_address(sink) == [[1, ordinary], [37, extra]]
+
+        # Audit can never claim the void interval; the good tail stays claimable.
+        assert http_error(lambda: request(sink, '/audit/open',
+                                          {'after': 1, 'through': 36})) == 409
+        assert http_error(lambda: request(sink, '/audit/open',
+                                          {'after': 1, 'through': 2})) == 409
+        claim = request(sink, '/audit/open', {'after': 0, 'through': 1})['id']
+        assert request(sink, f'/audit/page?id={claim}&after=0') == [[1, ordinary]]
+        request(sink, '/audit/close', {'id': claim})
+        tail = request(sink, '/audit/open', {'after': 36, 'through': 37})['id']
+        assert request(sink, f'/audit/page?id={tail}&after=36') == [[37, extra]]
+        request(sink, '/audit/close', {'id': tail})
+
+        # Offline reconciliation rejects the intersecting range before reading.
+        output = io.BytesIO()
+
+        class NeverRead:
+            def read(self, size=-1):
+                raise AssertionError('archive stream must not be read')
+
+        try:
+            sink_server.backend.reconcile(NeverRead(), 1, 36, output)
+        except Conflict as error:
+            assert str(error) == 'withdrawn', str(error)
+        else:
+            raise AssertionError('withdrawn reconcile did not raise')
+        assert output.getvalue() == b''
+
+        # The source's identity-less page preserves the original round forever.
+        assert drain_address(source) == (
+            [[1, ordinary]] + [[2 + i, values[i]] for i in range(35)] + [[37, extra]])
+
+        # A second forced reopen preserves both the source marker and sink tombstone.
+        sink_server.backend = Sink(root / 'sink.sqlite')
+        source_server.backend = Source(root / 'source.sqlite', sink_address=sink)
+        assert request(source, '/scan/withdraw', {'scanId': scan_id}) == interval
+        assert drain_address(sink) == [[1, ordinary], [37, extra]]
+
+    print('Withdraw case A: missing final batch -> withdrawal durable across '
+          'restart, late batch rejected whole, event 37 delivered, void hidden '
+          'from paging/audit/reconcile while source keeps the originals')
+
+
+def withdraw_case_public_but_reply_lost():
+    with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+        root = Path(directory)
+        sink_server, sink = stack.enter_context(server_on(Sink(root / 'sink.sqlite')))
+        source_server, source = stack.enter_context(server_on(
+            Source(root / 'source.sqlite', sink_address=sink)))
+        relay_proxy = FaultProxy(sink)
+        stack.callback(relay_proxy.close)
+        _relay_server, relay = stack.enter_context(
+            server_on(Relay('a', source, relay_proxy.address)))
+        scan_id = 'wd-public'
+        ordinary, values, extra = prepare_blocked_withdraw_round(source, relay, scan_id)
+        expected = [[1, ordinary]] + [[2 + i, values[i]] for i in range(35)] + [[37, extra]]
+
+        # Fault B: the final batch commits at the sink, but the /send reply is lost.
+        relay_proxy.mode = 'drop-response'
+        assert http_error(lambda: request(relay, '/send', {})) == 503
+        assert request(sink, '/checkpoint') == {'relay': 'a', 'epoch': 0, 'head': 37}
+        assert drain_address(sink) == expected
+
+        # Withdrawal must lose the race and preserve the complete round.
+        code, body = error_payload(
+            lambda: request(source, '/scan/withdraw', {'scanId': scan_id}))
+        assert code == 409, (code, body)
+        assert http_error(lambda: request(source, '/scan/withdraw',
+                                          {'scanId': scan_id})) == 409
+        # The round was never withdrawn, so identical scan retries stay 200.
+        assert request(source, '/scan',
+                       {'scanId': scan_id, 'values': values,
+                        'withdrawable': True}) == {'first': 2, 'last': 36}
+        assert http_error(lambda: request(source, '/scan', {
+            'scanId': scan_id, 'values': values, 'withdrawable': False})) == 409
+        changed = list(values)
+        changed[9] = changed[9] + '!'
+        assert http_error(lambda: request(source, '/scan', {
+            'scanId': scan_id, 'values': changed, 'withdrawable': True})) == 409
+
+        # The whole round remains auditable.
+        claim = request(sink, '/audit/open', {'after': 1, 'through': 36})['id']
+        assert drain_claim(sink, claim, 1) == [[2 + i, values[i]] for i in range(35)]
+        request(sink, '/audit/close', {'id': claim})
+
+        # A valid archive reconciles the public round from sink receipts.
+        output = io.BytesIO()
+        result = sink_server.backend.reconcile(io.BytesIO(b'QD4\x01'), 1, 36, output)
+        assert result['rows'] == 35
+        assert [json.loads(line) for line in output.getvalue().splitlines()] == \
+            [[2 + i, values[i]] for i in range(35)]
+
+        # The public result survives force-reopening both processes.
+        sink_server.backend = Sink(root / 'sink.sqlite')
+        source_server.backend = Source(root / 'source.sqlite', sink_address=sink)
+        assert request(sink, '/checkpoint')['head'] == 37
+        assert drain_address(sink) == expected
+        claim = request(sink, '/audit/open', {'after': 0, 'through': 37})['id']
+        assert drain_claim(sink, claim, 0) == expected
+
+    print('Withdraw case B: completed round with a lost reply rejected withdrawal; '
+          'the full round stayed pageable, claimable and reconcilable')
+
+
+def withdraw_timing_scenario():
+    with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+        root = Path(directory)
+        _sink_server, sink = stack.enter_context(server_on(Sink(root / 'sink.sqlite')))
+        gate = FaultProxy(sink)
+        stack.callback(gate.close)
+        gate.mode = 'hold-response'
+        _source_server, source = stack.enter_context(server_on(
+            Source(root / 'source.sqlite', sink_address=gate.address)))
+        _relay_server, relay = stack.enter_context(
+            server_on(Relay('a', source, sink)))
+
+        assert request(source, '/append', {'value': 'public-1'})['seq'] == 1
+        assert request(relay, '/stage', {}) == {'staged': 1}
+        assert request(relay, '/send', {}) == {'head': 1}
+        values = [f'timing-sample-{n:02d}' + ('q' * 12) for n in range(17)]
+        assert request(source, '/scan',
+                       {'scanId': 'timing-round', 'values': values,
+                        'withdrawable': True}) == {'first': 2, 'last': 18}
+        assert request(relay, '/stage', {}) == {'staged': 16}
+        assert request(relay, '/send', {}) == {'head': 1}
+
+        pool = ThreadPoolExecutor(max_workers=3)
+        withdraw_future = pool.submit(
+            request, source, '/scan/withdraw', {'scanId': 'timing-round'})
+        assert gate.seen.wait(5), 'withdrawal request never reached the proxy'
+
+        def append_check():
+            started = time.monotonic()
+            seq = request(source, '/append', {'value': 'timing-append'})['seq']
+            return seq, time.monotonic() - started
+
+        def page_check():
+            started = time.monotonic()
+            rows = request(sink, '/page?after=0')
+            return rows, time.monotonic() - started
+
+        append_future = pool.submit(append_check)
+        page_future = pool.submit(page_check)
+        seq, append_elapsed = append_future.result(timeout=5)
+        rows, page_elapsed = page_future.result(timeout=5)
+        assert seq == 19, seq
+        assert append_elapsed < 2.0, append_elapsed
+        assert page_elapsed < 2.0, page_elapsed
+        assert rows == [[1, 'public-1']], rows
+
+        gate.release()
+        outcome = withdraw_future.result(timeout=10)
+        assert outcome == {'scanId': 'timing-round', 'first': 2, 'last': 18}, outcome
+        pool.shutdown()
+        assert request(source, '/page?after=18') == [[19, 'timing-append']]
+
+    print('Withdraw timing: source /append and sink public /page returned correct '
+          'results within 2s while the withdrawal reply was held')
+
+
+def withdraw_demo():
+    withdraw_case_final_batch_missing()
+    withdraw_case_public_but_reply_lost()
+    withdraw_timing_scenario()
+    print('Withdrawal acceptance passed: both 503 races, restart idempotency, '
+          'whole-batch rejection, skip-paging/audit/reconcile and live latency')
+
+
 if __name__ == '__main__':
     if sys.argv[1:] == ['scan']:
         scan_demo()
+    elif sys.argv[1:] == ['withdraw']:
+        withdraw_demo()
     else:
         main(sys.argv[1:])

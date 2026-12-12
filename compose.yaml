@@ -13,7 +13,7 @@ x-default: &default
 services:
   source:
     <<: *default
-    command: [service.py, source, /tmp/source.sqlite, --bind, 0.0.0.0]
+    command: [service.py, source, /tmp/source.sqlite, --sink, sink:8080, --bind, 0.0.0.0]
   sink:
     <<: *default
     command: [service.py, sink, /tmp/sink.sqlite, --bind, 0.0.0.0]

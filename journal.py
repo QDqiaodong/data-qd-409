@@ -2,6 +2,7 @@
 
 from array import array
 from contextlib import closing, contextmanager
+import http.client
 import json
 import os
 import re
@@ -11,7 +12,8 @@ import time
 import uuid
 import zlib
 from threading import Event, Lock, Thread
-from urllib.request import pathname2url
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen, pathname2url
 
 PAGE = 16
 RESERVE = 64
@@ -41,6 +43,8 @@ MOVE_FAULT_BACKOFF = 0.2
 MOVE_CUTOVER_DEADLINE = 3.0
 MOVE_STATE_TABLE = 'source_move'
 
+WITHDRAW_TIMEOUT = 10.0
+
 
 class Conflict(ValueError):
     pass
@@ -56,6 +60,23 @@ class FloorConflict(Conflict):
 
 class NotFound(LookupError):
     pass
+
+
+class Gone(Exception):
+    """A round that was successfully withdrawn: an identical scan retry is 410."""
+
+
+class WithdrawUncertain(Exception):
+    """The withdrawal outcome could not be determined; retry the same request."""
+
+
+def post_json(address, path, obj, timeout=WITHDRAW_TIMEOUT):
+    """POST a JSON object to a trusted local service and parse its JSON reply."""
+    payload = json.dumps(obj).encode('utf-8')
+    request = Request(f'http://{address}{path}', data=payload,
+                     headers={'Content-Type': 'application/json'})
+    with urlopen(request, timeout=timeout) as response:
+        return json.load(response)
 
 
 def cursor(value):
@@ -154,8 +175,12 @@ class Journal:
 
 
 class Source(Journal):
-    def __init__(self, path):
+    def __init__(self, path, sink_address=None):
         super().__init__(path)
+        # When configured with the receiver address this source serves the
+        # operator-facing POST /scan/withdraw coordination endpoint.
+        self.sink_address = sink_address
+        self._withdraw_lock = Lock()
         with closing(self.connect()) as db:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS scans(
@@ -168,7 +193,18 @@ class Source(Journal):
                     epoch INTEGER NOT NULL,
                     seq INTEGER NOT NULL,
                     PRIMARY KEY (relay, epoch, seq)) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS scan_withdrawals(
+                    scan_id TEXT PRIMARY KEY,
+                    first INTEGER NOT NULL,
+                    last INTEGER NOT NULL,
+                    created REAL NOT NULL);
             ''')
+            # Migrate databases written before the withdrawable marker existed.
+            columns = {row[1] for row in db.execute('PRAGMA table_info(scans)')}
+            if 'withdrawable' not in columns:
+                db.execute('ALTER TABLE scans ADD COLUMN withdrawable '
+                           'INTEGER NOT NULL DEFAULT 0')
+            db.commit()
 
     def page(self, after, relay=None, epoch=None):
         after = cursor(after)
@@ -189,20 +225,30 @@ class Source(Journal):
                 'SELECT seq,value FROM events WHERE seq>? ORDER BY seq LIMIT ?',
                 (after, PAGE))]
 
-    def scan(self, scan_id, values):
+    def scan(self, scan_id, values, withdrawable=False):
         if not isinstance(scan_id, str) or SCAN_ID_RE.fullmatch(scan_id) is None:
             raise ValueError('scanId must be 1–48 of A–Z a–z 0–9 . _ -')
+        if not isinstance(withdrawable, bool):
+            raise ValueError('withdrawable must be a boolean')
         if not isinstance(values, list) or not SCAN_MIN <= len(values) <= SCAN_MAX:
             raise ValueError('scan must provide 17–64 values')
         bodies = [body(value) for value in values]
         encoded = json.dumps(bodies, ensure_ascii=False)
         with self.transaction(write=True) as db:
-            prior = db.execute('SELECT first,last,payload FROM scans WHERE scan_id=?',
+            prior = db.execute('SELECT first,last,payload,withdrawable '
+                               'FROM scans WHERE scan_id=?',
                                (scan_id,)).fetchone()
             if prior is not None:
-                first, last, stored = prior
-                if json.loads(stored) != bodies:
+                first, last, stored, stored_flag = prior
+                # The withdrawable marker is confirmed with the scanId exactly
+                # like the payload: a retry may not rewrite either one.
+                if json.loads(stored) != bodies or bool(stored_flag) != withdrawable:
                     raise Conflict('scanId already used with different content')
+                withdrawn = db.execute(
+                    'SELECT 1 FROM scan_withdrawals WHERE scan_id=?',
+                    (scan_id,)).fetchone()
+                if withdrawn is not None:
+                    raise Gone('scan round was withdrawn')
                 return {'first': first, 'last': last}
             count = db.execute('SELECT count(*) FROM scans').fetchone()[0]
             if count >= SCAN_LIMIT:
@@ -211,9 +257,70 @@ class Source(Journal):
             for value in bodies[1:]:
                 db.execute('INSERT INTO events(value) VALUES(?)', (value,))
             last = first + len(bodies) - 1
-            db.execute('INSERT INTO scans(scan_id,first,last,payload) VALUES(?,?,?,?)',
-                       (scan_id, first, last, encoded))
+            db.execute('INSERT INTO scans(scan_id,first,last,payload,withdrawable) '
+                       'VALUES(?,?,?,?,?)',
+                       (scan_id, first, last, encoded, 1 if withdrawable else 0))
             return {'first': first, 'last': last}
+
+    def withdraw(self, scan_id):
+        """Operator withdrawal of one voided, partially delivered round.
+
+        The receiver makes the atomic decision against a concurrently
+        committing final batch; this source persists the same interval so a
+        lost reply or a force-restart still yields it on the identical retry.
+        """
+        if not isinstance(scan_id, str) or SCAN_ID_RE.fullmatch(scan_id) is None:
+            raise ValueError('scanId must be 1–48 of A–Z a–z 0–9 . _ -')
+        with self._withdraw_lock:
+            with self.transaction() as db:
+                row = db.execute(
+                    '''SELECT s.first, s.last, s.withdrawable, w.first
+                       FROM scans s
+                       LEFT JOIN scan_withdrawals w ON w.scan_id = s.scan_id
+                       WHERE s.scan_id=?''', (scan_id,)).fetchone()
+            if row is None:
+                raise NotFound('unknown scanId')
+            first, last, withdrawable, marker_first = row
+            if marker_first is not None:
+                # The source-side decision is durable: answer from local state
+                # even if the receiver is currently unreachable.
+                return {'scanId': scan_id, 'first': first, 'last': last}
+            if not bool(withdrawable):
+                raise Conflict('scan round is not marked withdrawable')
+            if not self.sink_address:
+                raise WithdrawUncertain('source has no sink address configured')
+            try:
+                outcome = post_json(self.sink_address, '/scan/withdraw',
+                                    {'scanId': scan_id})
+            except HTTPError as error:
+                try:
+                    with error:
+                        detail = json.load(error).get('error')
+                except Exception:
+                    detail = None
+                if error.code == 409:
+                    raise Conflict(detail or 'scan round cannot be withdrawn')
+                if error.code == 404:
+                    # The receiver never registered the round: it has not
+                    # partially arrived, so the withdrawal condition fails.
+                    raise Conflict('scan round has not partially reached the sink')
+                if error.code == 400:
+                    raise ValueError(detail or 'invalid scanId')
+                raise WithdrawUncertain('sink withdrawal result is unknown')
+            except (URLError, http.client.HTTPException, OSError) as error:
+                raise WithdrawUncertain(f'sink withdrawal unavailable: {error}')
+            try:
+                with self.transaction(write=True) as db:
+                    db.execute(
+                        'INSERT OR IGNORE INTO scan_withdrawals'
+                        '(scan_id,first,last,created) VALUES(?,?,?,?)',
+                        (scan_id, outcome['first'], outcome['last'], time.time()))
+            except sqlite3.Error as error:
+                # The sink already decided; the identical retry reconciles the
+                # local marker instead of reporting a hard failure.
+                raise WithdrawUncertain(f'withdrawal marker could not be persisted: {error}')
+            return {'scanId': scan_id, 'first': outcome['first'],
+                    'last': outcome['last']}
 
     def scan_ranges(self, low, high):
         """Scan descriptors whose contiguous range intersects inclusive [low, high]."""
@@ -284,12 +391,13 @@ class SourceMove:
     migration (``original``) or serves the target (``target``).
     """
 
-    def __init__(self, original_path, target_path):
+    def __init__(self, original_path, target_path, sink_address=None):
         self.original_path = os.fspath(original_path)
         self.target_path = os.fspath(target_path)
+        self.sink_address = sink_address
         if os.path.abspath(self.original_path) == os.path.abspath(self.target_path):
             raise ValueError('move target must be a different database path')
-        self.original = Source(self.original_path)
+        self.original = Source(self.original_path, sink_address=sink_address)
         self._ensure_state_table(self.original)
         self._target = None
         self._target_lock = Lock()
@@ -341,7 +449,7 @@ class SourceMove:
     def _open_target(self):
         with self._target_lock:
             if self._target is None:
-                target = Source(self.target_path)
+                target = Source(self.target_path, sink_address=self.sink_address)
                 self._ensure_state_table(target)
                 self._target = target
             return self._target
@@ -378,12 +486,13 @@ class SourceMove:
                 return copied
 
     def _sync_scans(self, src, dst):
-        # Scan identifiers are immutable (a changed payload is rejected at the
-        # source), so only newly seen rounds need copying; their stored payload
-        # is copied verbatim to preserve retry/conflict semantics.
+        # Scan identifiers are immutable (a changed payload or withdrawable
+        # marker is rejected at the source), so only newly seen rounds need
+        # copying; their stored payload and marker are copied verbatim to
+        # preserve retry/conflict/410 semantics.
         with src.transaction() as db:
             rows = db.execute(
-                'SELECT scan_id,first,last,payload FROM scans').fetchall()
+                'SELECT scan_id,first,last,payload,withdrawable FROM scans').fetchall()
         with dst.transaction() as db:
             known = {row[0] for row in db.execute('SELECT scan_id FROM scans')}
         missing = [row for row in rows if row[0] not in known]
@@ -391,8 +500,25 @@ class SourceMove:
             chunk = missing[start:start + MOVE_BATCH]
             with dst.transaction(write=True) as db:
                 db.executemany(
-                    'INSERT OR IGNORE INTO scans(scan_id,first,last,payload) '
-                    'VALUES(?,?,?,?)', chunk)
+                    'INSERT OR IGNORE INTO scans'
+                    '(scan_id,first,last,payload,withdrawable) VALUES(?,?,?,?,?)', chunk)
+        return len(missing)
+
+    def _sync_withdrawals(self, src, dst):
+        # Durable withdrawal markers are part of the served source state and
+        # must reach the target before it may take over.
+        with src.transaction() as db:
+            rows = db.execute(
+                'SELECT scan_id,first,last,created FROM scan_withdrawals').fetchall()
+        with dst.transaction() as db:
+            known = {row[0] for row in db.execute('SELECT scan_id FROM scan_withdrawals')}
+        missing = [row for row in rows if row[0] not in known]
+        for start in range(0, len(missing), MOVE_BATCH):
+            chunk = missing[start:start + MOVE_BATCH]
+            with dst.transaction(write=True) as db:
+                db.executemany(
+                    'INSERT OR IGNORE INTO scan_withdrawals'
+                    '(scan_id,first,last,created) VALUES(?,?,?,?)', chunk)
         return len(missing)
 
     def _sync_acks(self, src, dst):
@@ -416,13 +542,15 @@ class SourceMove:
         self._sync_events(self.original, target)
         self._sync_scans(self.original, target)
         self._sync_acks(self.original, target)
+        self._sync_withdrawals(self.original, target)
 
     def _verify_complete(self, target):
         """Exact row-set equality for every table the source serves from."""
         statements = (
             'SELECT seq,value FROM events ORDER BY seq',
-            'SELECT scan_id,first,last,payload FROM scans ORDER BY scan_id',
+            'SELECT scan_id,first,last,payload,withdrawable FROM scans ORDER BY scan_id',
             'SELECT relay,epoch,seq FROM scan_acks ORDER BY relay,epoch,seq',
+            'SELECT scan_id,first,last,created FROM scan_withdrawals ORDER BY scan_id',
         )
         for statement in statements:
             with self.original.transaction() as source_db, \
@@ -445,7 +573,8 @@ class SourceMove:
                 with self._sync_lock:
                     copied = (self._sync_events(self.original, target)
                               + self._sync_scans(self.original, target)
-                              + self._sync_acks(self.original, target))
+                              + self._sync_acks(self.original, target)
+                              + self._sync_withdrawals(self.original, target))
             except Exception:
                 # Read-only or unavailable target volume: keep serving the
                 # original and retry; no exception ever reaches request threads.
@@ -542,9 +671,16 @@ class SourceMove:
         with self._write_gate:
             return self.serving.append(value)
 
-    def scan(self, scan_id, values):
+    def scan(self, scan_id, values, withdrawable=False):
+        if withdrawable:
+            # Online migration serves databases without withdrawable rounds;
+            # the marker and its coordination are not part of the move surface.
+            raise Conflict('withdrawable scans are unavailable while migrating')
         with self._write_gate:
-            return self.serving.scan(scan_id, values)
+            return self.serving.scan(scan_id, values, withdrawable=False)
+
+    def withdraw(self, scan_id):
+        return self.serving.withdraw(scan_id)
 
     def scan_ranges(self, low, high):
         return self.serving.scan_ranges(low, high)
@@ -600,6 +736,11 @@ class Sink(Journal):
                     scan_id TEXT PRIMARY KEY,
                     first INTEGER NOT NULL,
                     last INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS withdrawn(
+                    scan_id TEXT PRIMARY KEY,
+                    first INTEGER NOT NULL,
+                    last INTEGER NOT NULL,
+                    created REAL NOT NULL);
                 INSERT OR IGNORE INTO meta VALUES('floor',0);
             ''')
             # Migrate databases from before whole-round delivery: every event
@@ -638,12 +779,22 @@ class Sink(Journal):
 
         Scan fragments are stored at their real sequences as soon as the
         current generation accepts them, but they stay outside the public
-        prefix until every sequence of their round is present.
+        prefix until every sequence of their round is present.  A withdrawn
+        interval is a permanent hole: the frontier crosses its whole range
+        without ever exposing a void body.
         """
         head = Sink.public_head(db)
-        while db.execute('SELECT 1 FROM events WHERE seq=?', (head + 1,)).fetchone() is not None:
+        intervals = Sink.withdrawn_intervals(db)
+        while True:
+            nxt = head + 1
+            void = Sink.withdrawn_at(intervals, nxt)
+            if void is not None:
+                head = void[1]
+                continue
+            if db.execute('SELECT 1 FROM events WHERE seq=?', (nxt,)).fetchone() is None:
+                break
             scan = db.execute('SELECT first,last FROM scan_rounds WHERE first<=? AND last>=?',
-                              (head + 1, head + 1)).fetchone()
+                              (nxt, nxt)).fetchone()
             if scan is not None:
                 first, last = scan
                 present = db.execute(
@@ -654,6 +805,47 @@ class Sink(Journal):
             head += 1
         db.execute("UPDATE meta SET value=? WHERE key='pub_head'", (head,))
         return head
+
+    @staticmethod
+    def withdrawn_intervals(db):
+        return [(first, last) for first, last in db.execute(
+            'SELECT first,last FROM withdrawn ORDER BY first')]
+
+    @staticmethod
+    def withdrawn_at(intervals, seq):
+        for first, last in intervals:
+            if first <= seq <= last:
+                return first, last
+        return None
+
+    @staticmethod
+    def withdrawn_overlap(db, after, through):
+        """Whether the ``(after, through]`` query range touches a void round."""
+        return db.execute(
+            'SELECT 1 FROM withdrawn WHERE first <= ? AND last > ? LIMIT 1',
+            (through, after)).fetchone() is not None
+
+    @staticmethod
+    def gap_covered_by_withdrawals(intervals, low, high):
+        """Whether every sequence strictly between ``low`` and ``high`` is void.
+
+        The row at ``high`` is the new delivery itself (already checked not to
+        lie in a withdrawn interval); only the missing sequences
+        ``low+1 .. high-1`` have to be covered by tombstones.
+        """
+        if high <= low + 1:
+            return True
+        cursor = low + 1
+        end = high - 1
+        for first, last in intervals:
+            if last < cursor:
+                continue
+            if first > cursor:
+                return False
+            cursor = max(cursor, last + 1)
+            if cursor > end:
+                return True
+        return cursor > end
 
     @staticmethod
     def scan_overlap(db, after, through, descriptors=()):
@@ -683,8 +875,57 @@ class Sink(Journal):
                 raise FloorConflict(floor)
             public = self.public_head(db)
             return [list(entry) for entry in db.execute(
-                'SELECT seq,value FROM events WHERE seq>? AND seq<=? ORDER BY seq LIMIT ?',
+                '''SELECT e.seq, e.value FROM events e
+                   WHERE e.seq>? AND e.seq<=?
+                     AND NOT EXISTS (SELECT 1 FROM withdrawn w
+                                     WHERE e.seq BETWEEN w.first AND w.last)
+                   ORDER BY e.seq LIMIT ?''',
                 (after, public, PAGE))]
+
+    def withdraw(self, scan_id):
+        """Atomically decide the fate of one round at the receiver.
+
+        This is the linearization point against a concurrently committing
+        final ``/accept`` batch.  A round whose final fragments already made
+        the public prefix cross it is rejected (the round is preserved); a
+        partially arrived round that still sits at the public frontier is
+        marked void and the head crosses its whole interval.  The decision is
+        durable and idempotent across restarts and lost replies.
+        """
+        if not isinstance(scan_id, str) or SCAN_ID_RE.fullmatch(scan_id) is None:
+            raise ValueError('invalid scanId')
+        with self.transaction(write=True) as db:
+            existing = db.execute('SELECT first,last FROM withdrawn WHERE scan_id=?',
+                                  (scan_id,)).fetchone()
+            if existing is not None:
+                return {'scanId': scan_id, 'first': existing[0], 'last': existing[1]}
+            round_row = db.execute('SELECT first,last FROM scan_rounds WHERE scan_id=?',
+                                   (scan_id,)).fetchone()
+            if round_row is None:
+                # No descriptor (hence no fragment batch) has ever arrived.
+                raise NotFound('scan round has not reached the sink')
+            first, last = round_row
+            head = self.public_head(db)
+            if head >= last:
+                # The final batch committed and advance_public crossed the
+                # complete round (possibly plus trailing events): the round
+                # is already public and must be preserved.
+                raise Conflict('scan round is already public')
+            if head + 1 != first:
+                # Something earlier still blocks the prefix, or the frontier
+                # is inside the interval: this round is not the blocker.
+                raise Conflict('scan round does not block public progress')
+            present = db.execute(
+                'SELECT count(*) FROM events WHERE seq BETWEEN ? AND ?',
+                (first, last)).fetchone()[0]
+            if present >= last - first + 1:
+                # Defensive: every fragment is stored but the frontier has not
+                # crossed it.  Completing accepts advance in the same txn.
+                raise Conflict('scan round is already public')
+            db.execute('INSERT INTO withdrawn(scan_id,first,last,created) '
+                       'VALUES(?,?,?,?)', (scan_id, first, last, time.time()))
+            self.advance_public(db)
+            return {'scanId': scan_id, 'first': first, 'last': last}
 
     def _checkpoint(self):
         for attempt in range(50):
@@ -707,6 +948,8 @@ class Sink(Journal):
                 raise Conflict('claim range was compacted')
             if through > state['head']:
                 raise Conflict('claim range is not fully acknowledged')
+            if self.withdrawn_overlap(db, after, through):
+                raise Conflict('claim range intersects a withdrawn round')
             (held,) = db.execute('SELECT count(*) FROM claims WHERE open=1').fetchone()
             if held >= CLAIMS:
                 raise Conflict('claim limit reached')
@@ -727,7 +970,11 @@ class Sink(Journal):
             if not start <= after <= through:
                 raise ValueError('outside claim range')
             return [list(entry) for entry in db.execute(
-                'SELECT seq,value FROM events WHERE seq>? AND seq<=? ORDER BY seq LIMIT ?',
+                '''SELECT e.seq, e.value FROM events e
+                   WHERE e.seq>? AND e.seq<=?
+                     AND NOT EXISTS (SELECT 1 FROM withdrawn w
+                                     WHERE e.seq BETWEEN w.first AND w.last)
+                   ORDER BY e.seq LIMIT ?''',
                 (after, through, PAGE))]
 
     def close_claim(self, claim):
@@ -867,6 +1114,13 @@ class Sink(Journal):
             if (state['relay'], state['epoch']) != (relay, epoch):
                 raise Conflict('relay no longer owns delivery')
             floor = self.floor(db)
+            intervals = self.withdrawn_intervals(db)
+            # A late or replayed batch that touches any voided sequence is
+            # rejected whole: none of its rows (including trailing normal
+            # events) is committed; the good rows can be re-staged afterwards.
+            for seq, _value in rows:
+                if self.withdrawn_at(intervals, seq) is not None:
+                    raise Conflict('batch includes sequences of a withdrawn round')
             # The delivery frontier includes scan fragments already stored
             # behind the public prefix; the returned head stays public.
             frontier = db.execute('SELECT coalesce(max(seq),0) FROM events').fetchone()[0]
@@ -885,7 +1139,10 @@ class Sink(Journal):
                     prior = db.execute('SELECT value FROM events WHERE seq=?', (seq,)).fetchone()
                     if prior != (value,):
                         raise Conflict('replayed sequence differs from receipt')
-                elif seq == frontier + 1:
+                elif seq == frontier + 1 or self.gap_covered_by_withdrawals(
+                        intervals, frontier, seq):
+                    # The gap between the stored frontier and this row consists
+                    # solely of withdrawn rounds, which will never be delivered.
                     db.execute('INSERT INTO events VALUES(?,?)', (seq, value))
                     frontier = seq
                 else:
@@ -914,6 +1171,11 @@ class Sink(Journal):
             head = self.public_head(db)
         if through > head:
             raise Conflict('unconfirmed')
+        # A range touching a withdrawn round has no reconciliation standing:
+        # refuse before the first archive byte is read and leave output empty.
+        with self.transaction() as db:
+            if self.withdrawn_overlap(db, after, through):
+                raise Conflict('withdrawn')
 
         size = through - after
         # Reconcile bodies are variable length, so they are spooled to an
@@ -1056,3 +1318,7 @@ class Sink(Journal):
             return {'rows': emitted, 'head': head, 'floor': floor}
         finally:
             spool.close()
+
+
+# Alternative direct-call name for the receiver-side atomic withdrawal.
+Sink.withdraw_scan = Sink.withdraw
